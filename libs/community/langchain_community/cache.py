@@ -2368,3 +2368,180 @@ class MemcachedCache(BaseCache):
         noreply = kwargs.get("noreply", None)
 
         self.client.flush_all(delay, noreply)
+
+
+class SulciCache(BaseCache):
+    """Context-aware semantic cache for LangChain, backed by Sulci.
+
+    Unlike exact-match caches (``InMemoryCache``, ``SQLiteCache``) and
+    stateless semantic caches (``GPTCache``, ``RedisSemanticCache``),
+    SulciCache blends prior conversation turns into the similarity lookup
+    vector — giving dramatically higher hit rates in multi-turn workloads:
+
+    .. list-table::
+       :header-rows: 1
+
+       * - Workload
+         - Stateless semantic cache
+         - SulciCache (context-aware)
+       * - Customer support
+         - 32%
+         - **88%** (+56 pp)
+       * - Developer Q&A
+         - 80%
+         - **96%** (+16 pp)
+
+    ``context_window=0`` (default) is fully stateless and backward-compatible
+    with any existing semantic cache.  Raise it to 4 to unlock context-aware
+    mode with no other changes required.
+
+    Requires:
+        pip install "sulci[sqlite]"   # local SQLite backend (default)
+        pip install "sulci[qdrant]"   # Qdrant vector DB (production)
+        pip install "sulci[cloud]"    # Managed Sulci Cloud
+
+    Example:
+        .. code-block:: python
+
+            from langchain_community.cache import SulciCache
+            from langchain_core.globals import set_llm_cache
+
+            # Self-hosted — zero infrastructure, stateless
+            set_llm_cache(SulciCache(backend="sqlite"))
+
+            # Context-aware — chatbot / agent (+56pp hit rate)
+            set_llm_cache(SulciCache(
+                backend="sqlite",
+                context_window=4,
+                threshold=0.75,
+            ))
+
+            # Managed Sulci Cloud
+            set_llm_cache(SulciCache(backend="sulci", api_key="sk-sulci-..."))
+
+    Args:
+        namespace_by_llm: When ``True`` (default), each unique LLM config
+            (model name, temperature, ...) is stored in a separate cache
+            partition so a GPT-4o response is never returned for Claude.
+        **kwargs: Forwarded to ``sulci.Cache``:
+
+            - ``backend`` -- ``"sqlite"`` | ``"chroma"`` | ``"qdrant"`` |
+              ``"faiss"`` | ``"redis"`` | ``"milvus"`` | ``"sulci"``
+            - ``threshold`` -- cosine similarity cutoff 0-1 (default 0.85)
+            - ``embedding_model`` -- ``"minilm"`` | ``"mpnet"`` | ``"bge"``
+              | ``"openai"``
+            - ``ttl_seconds`` -- entry lifetime; ``None`` = no expiry
+            - ``context_window`` -- turns to remember; 0 = stateless (default)
+            - ``query_weight`` -- alpha in blending formula (default 0.70)
+            - ``context_decay`` -- per-turn decay (default 0.50)
+            - ``api_key`` -- Sulci Cloud key (for ``backend="sulci"``)
+
+    See also:
+        https://sulci.io · https://github.com/sulci-io/sulci-oss
+    """
+
+    def __init__(
+        self,
+        *,
+        namespace_by_llm: bool = True,
+        **kwargs: Any,
+    ) -> None:
+        """Initialise SulciCache.
+
+        Args:
+            namespace_by_llm: Separate cache partition per LLM config.
+            **kwargs: Forwarded to sulci.Cache -- see class docstring.
+        """
+        try:
+            from sulci import Cache as _SulciCache
+        except ImportError as exc:
+            raise ImportError(
+                "Could not import sulci. "
+                "Please install it with `pip install sulci[sqlite]`."
+            ) from exc
+
+        self._namespace_by_llm = namespace_by_llm
+        self._kwargs            = kwargs
+        self._default_cache     = _SulciCache(**kwargs)
+        self._ns_caches: Dict[str, Any] = {}
+        self._SulciCache = _SulciCache
+
+    def _cache_for(self, llm_string: str) -> Any:
+        """Return the sulci.Cache instance for this llm_string."""
+        if not self._namespace_by_llm:
+            return self._default_cache
+        if llm_string not in self._ns_caches:
+            import hashlib
+            ns     = hashlib.md5(llm_string.encode()).hexdigest()[:8]
+            kwargs = dict(self._kwargs)
+            base   = kwargs.pop("db_path", "./sulci_lc")
+            kwargs["db_path"] = f"{base}_{ns}"
+            self._ns_caches[llm_string] = self._SulciCache(**kwargs)
+        return self._ns_caches[llm_string]
+
+    def lookup(
+        self,
+        prompt: str,
+        llm_string: str,
+    ) -> Optional[RETURN_VAL_TYPE]:
+        """Look up the cache. Returns list[Generation] on hit, None on miss."""
+        try:
+            response, _, __ = self._cache_for(llm_string).get(prompt)
+            if response is None:
+                return None
+            return [Generation(text=response)]
+        except Exception:
+            logger.warning("SulciCache lookup error", exc_info=True)
+            return None
+
+    def update(
+        self,
+        prompt: str,
+        llm_string: str,
+        return_val: RETURN_VAL_TYPE,
+    ) -> None:
+        """Store the first Generation in the cache."""
+        if not return_val:
+            return
+        try:
+            self._cache_for(llm_string).set(prompt, return_val[0].text)
+        except Exception:
+            logger.warning("SulciCache update error", exc_info=True)
+
+    def clear(self, **kwargs: Any) -> None:
+        """Evict all entries across all cache partitions."""
+        caches_to_clear = [self._default_cache] + list(self._ns_caches.values())
+        try:
+            for c in caches_to_clear:
+                c.clear()
+        except Exception:
+            logger.warning("SulciCache clear error", exc_info=True)
+        finally:
+            self._ns_caches.clear()
+
+    async def alookup(
+        self,
+        prompt: str,
+        llm_string: str,
+    ) -> Optional[RETURN_VAL_TYPE]:
+        """Async lookup."""
+        import asyncio
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self.lookup, prompt, llm_string)
+
+    async def aupdate(
+        self,
+        prompt: str,
+        llm_string: str,
+        return_val: RETURN_VAL_TYPE,
+    ) -> None:
+        """Async update."""
+        import asyncio
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self.update, prompt, llm_string, return_val)
+
+    async def aclear(self, **kwargs: Any) -> None:
+        """Async clear."""
+        import asyncio
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self.clear)

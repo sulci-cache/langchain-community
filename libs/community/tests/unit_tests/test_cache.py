@@ -302,3 +302,73 @@ def test_sql_alchemy_cache() -> None:
         llm_output=None,
     )
     assert output == expected_output
+
+
+class TestSulciCache:
+    """Tests for SulciCache — mocked so sulci install not required."""
+
+    @pytest.fixture
+    def mock_sulci_cache(self, tmp_path, monkeypatch):
+        """Mock sulci.Cache so tests run without sulci installed."""
+        from unittest.mock import MagicMock
+        mock_cache = MagicMock()
+        mock_cache.get.return_value = (None, 0.0, 0)   # default: miss
+        mock_cache.stats.return_value = {
+            "hits": 0, "misses": 0, "hit_rate": 0.0,
+            "saved_cost": 0.0, "total_queries": 0,
+        }
+        mock_module = MagicMock()
+        mock_module.Cache.return_value = mock_cache
+        monkeypatch.setitem(__import__('sys').modules, 'sulci', mock_module)
+        return mock_cache
+
+    def test_miss_returns_none(self, mock_sulci_cache, tmp_path):
+        from langchain_community.cache import SulciCache
+        cache = SulciCache(
+            backend="sqlite",
+            db_path=str(tmp_path / "lc_test"),
+            namespace_by_llm=False,
+        )
+        mock_sulci_cache.get.return_value = (None, 0.0, 0)
+        assert cache.lookup("What is Python?", "gpt-4o") is None
+
+    def test_update_then_lookup_hit(self, mock_sulci_cache, tmp_path):
+        from langchain_community.cache import SulciCache
+        from langchain_core.outputs import Generation
+        cache = SulciCache(
+            backend="sqlite",
+            db_path=str(tmp_path / "lc_test"),
+            namespace_by_llm=False,
+        )
+        cache.update("What is Python?", "gpt-4o",
+                     [Generation(text="Python is a language.")])
+        mock_sulci_cache.get.return_value = ("Python is a language.", 1.0, 0)
+        result = cache.lookup("What is Python?", "gpt-4o")
+        assert result is not None
+        assert result[0].text == "Python is a language."
+
+    def test_clear(self, mock_sulci_cache, tmp_path):
+        from langchain_community.cache import SulciCache
+        cache = SulciCache(
+            backend="sqlite",
+            db_path=str(tmp_path / "lc_test"),
+            namespace_by_llm=False,
+        )
+        cache.clear()
+        mock_sulci_cache.clear.assert_called_once()
+
+    def test_sulci_not_installed_raises_import_error(self, monkeypatch):
+        import sys
+        monkeypatch.delitem(sys.modules, 'sulci', raising=False)
+        real_import = __builtins__.__import__ if hasattr(__builtins__, '__import__') \
+                      else __import__
+        import builtins
+        real_import = builtins.__import__
+        def mock_import(name, *args, **kwargs):
+            if name == "sulci":
+                raise ImportError("no module named sulci")
+            return real_import(name, *args, **kwargs)
+        monkeypatch.setattr(builtins, "__import__", mock_import)
+        from langchain_community.cache import SulciCache
+        with pytest.raises(ImportError, match="sulci"):
+            SulciCache(backend="sqlite")
